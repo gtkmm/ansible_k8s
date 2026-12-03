@@ -1,0 +1,260 @@
+---
+- name: Installer Docker et Kubernetes sur un nœud unique Ubuntu
+  hosts: kubernetes
+  become: yes
+  vars:
+    # Définir la version majeure de Kubernetes souhaitée
+    k8s_version_short: "v1.31"
+    k8s_version: "1.31.14"
+
+  tasks:
+    - name: 0. Nettoyer les fichiers Docker résiduels qui bloquent APT
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/apt/keyrings/docker.asc
+        - /etc/apt/keyrings/docker.gpg
+        - /etc/apt/sources.list.d/docker.list
+
+    - name: 1. Mettre à jour le cache APT
+      ansible.builtin.apt:
+        update_cache: yes
+
+    - name: 2. Installer les dépendances requises
+      ansible.builtin.apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+
+    - name: 3. Désactiver la mémoire Swap (Requis par K8s)
+      ansible.builtin.command: swapoff -a
+      changed_when: true
+
+    - name: 4. Désactiver le Swap de manière permanente dans fstab
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^([^#].*?\sswap\s+swap\s+.*)$'
+        replace: '# \1'
+
+    - name: 5. Charger les modules réseau du noyau requis
+      community.general.modprobe:
+        name: "{{ item }}"
+        state: present
+      loop:
+        - overlay
+        - br_netfilter
+
+    - name: 6. Persister les modules du noyau au démarrage
+      ansible.builtin.copy:
+        content: |
+          overlay
+          br_netfilter
+        dest: /etc/modules-load.d/k8s.conf
+        mode: "0644"
+
+    - name: 7. Configurer les paramètres sysctl pour le réseau Kubernetes
+      ansible.posix.sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        sysctl_file: /etc/sysctl.d/k8s.conf
+        state: present
+        reload: yes
+      loop:
+        - { name: "net.bridge.bridge-nf-call-iptables", value: "1" }
+        - { name: "net.bridge.bridge-nf-call-ip6tables", value: "1" }
+        - { name: "net.ipv4.ip_forward", value: "1" }
+
+    - name: 8. Créer le dossier pour les clés GPG d'APT
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    # --- SECTION DOCKER & CONTAINERD ---
+    - name: Nettoyer les anciennes configurations Docker conflictuelles
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/apt/keyrings/docker.gpg
+        - /etc/apt/keyrings/docker.asc
+        - /etc/apt/sources.list.d/docker.list
+
+    - name: 9. Télécharger la clé depuis l'API Web du Keyserver Ubuntu
+      ansible.builtin.get_url:
+        url: "https://download.docker.com/linux/ubuntu/gpg"
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+        force: yes
+
+    - name: 9b. Nettoyer le dépôt Docker erroné sur le disque
+      ansible.builtin.file:
+        path: /etc/apt/sources.list.d/docker.list
+        state: absent
+
+    - name: 10. Configure Docker APT repository
+      ansible.builtin.apt_repository:
+        repo: "deb [arch={{ ansible_architecture | replace('x86_64', 'amd64') }} signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        filename: docker
+        state: present
+
+    - name: 10b. Mettre à jour le cache APT
+      ansible.builtin.apt:
+        update_cache: yes
+
+    - name: 11. Installer Docker Engine, CLI et Containerd
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd
+          - conntrack
+          - socat
+          - ebtables
+          - ethtool
+          - iptables
+        update_cache: yes
+        state: present
+
+    - name: 12. Créer le répertoire de configuration containerd
+      ansible.builtin.file:
+        path: /etc/containerd
+        state: directory
+        mode: "0755"
+
+    - name: 12b. Générer une configuration complète et propre de containerd
+      ansible.builtin.shell:
+        cmd: containerd config default > /etc/containerd/config.toml
+      register: containerd_config
+      changed_when: true
+
+    - name: 13. Configurer SystemdCgroup pour Kubernetes
+      ansible.builtin.replace:
+        path: /etc/containerd/config.toml
+        regexp: "SystemdCgroup = false"
+        replace: "SystemdCgroup = true"
+      register: containerd_cgroup
+
+    - name: 13b. S'assurer que le plugin CRI n'est pas désactivé
+      ansible.builtin.lineinfile:
+        path: /etc/containerd/config.toml
+        regexp: '^disabled_plugins\s*='
+        state: absent
+      register: containerd_cri
+
+    - name: 13c. Redémarrer containerd après configuration
+      ansible.builtin.systemd:
+        name: containerd
+        state: restarted
+        enabled: true
+        daemon_reload: true
+      
+    - name: 13cc. Tester l'API CRI avant kubeadm
+      ansible.builtin.command:
+        cmd: crictl --runtime-endpoint=unix:///run/containerd/containerd.sock info
+      register: cri_info
+      changed_when: false
+
+    - name: 13d. Vérifier que containerd fonctionne
+      ansible.builtin.systemd:
+        name: containerd
+        state: started
+
+    - name: 13e. Vérifier que le plugin CRI est disponible
+      ansible.builtin.shell:
+        cmd: ctr plugins ls | grep -i cri
+      register: containerd_cri_status
+      changed_when: false
+
+    - name: 13f. Afficher le statut CRI
+      ansible.builtin.debug:
+        var: containerd_cri_status.stdout
+    # --- SECTION KUBERNETES ---
+
+    - name: 14. Download Kubernetes repository signing key
+      ansible.builtin.get_url:
+        url: https://pkgs.k8s.io/core:/stable:/{{k8s_version_short}}/deb/Release.key
+        dest: /etc/apt/keyrings/kubernetes-apt-keyring.asc
+        mode: "0644"
+
+    - name: 15.Configure Kubernetes repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.asc] https://pkgs.k8s.io/core:/stable:/{{k8s_version_short}}/deb/ /"
+        filename: kubernetes
+        state: present
+
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+
+    - name: 16. Installer kubelet, kubeadm et kubectl
+      ansible.builtin.apt:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        update_cache: yes
+        state: present
+
+    - name: 17. Verrouiller la version des paquets K8s (Empêcher les mises à jour accidentelles)
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop:
+        - kubelet
+        - kubeadm
+        - kubectl
+
+    - name: 18. Initialiser le Master Node avec kubeadm
+      ansible.builtin.command:
+        cmd: >
+          kubeadm init
+          --kubernetes-version=v1.31.14
+          --pod-network-cidr=10.244.0.0/16
+          --cri-socket=unix:///run/containerd/containerd.sock
+      args:
+        creates: /etc/kubernetes/admin.conf
+      register: kubeadm_init
+
+    - name: 19. Créer le dossier .kube pour l'utilisateur root
+      ansible.builtin.file:
+        path: /root/.kube
+        state: directory
+        mode: "0755"
+
+    - name: 20. Copier la configuration admin de Kubernetes vers root
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /root/.kube/config
+        remote_src: yes
+        mode: "0600"
+
+    - name: 21. Retirer le 'Taint' Control-Plane pour autoriser les Pods sur un nœud unique
+      ansible.builtin.shell: |
+        kubectl taint nodes --all node-role.kubernetes.io/control-plane- --kubeconfig=/etc/kubernetes/admin.conf
+      register: taint_removal
+      failed_when:
+        - taint_removal.rc != 0
+        - "'not found' not in taint_removal.stderr"
+      changed_when: "'untainted' in taint_removal.stdout"
+
+    - name: 22. Installer le plugin réseau Calico (CNI)
+      ansible.builtin.shell: |
+        kubectl apply \
+          -f https://raw.githubusercontent.com/projectcalico/calico/v3.29.2/manifests/calico.yaml \
+          --kubeconfig=/etc/kubernetes/admin.conf
+      args:
+        creates: /etc/cni/net.d/10-calico.conflist
+
+  handlers:
+    - name: Redémarrer containerd
+      ansible.builtin.systemd:
+        name: containerd
+        state: restarted
+        enabled: yes
+
