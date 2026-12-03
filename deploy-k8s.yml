@@ -251,6 +251,24 @@
       args:
         creates: /etc/cni/net.d/10-calico.conflist
 
+    - name: Créer le répertoire .kube pour l'utilisateur
+      ansible.builtin.file:
+        path: "{{ ansible_env.HOME }}/.kube"
+        state: directory
+        owner: "{{ ansible_user_id }}"
+        group: "{{ ansible_user_gid }}"
+        mode: '0755'
+
+    - name: Copier le fichier admin.conf dans le dossier .kube de l'utilisateur
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: "{{ ansible_env.HOME }}/.kube/config"
+        remote_src: true
+        owner: "{{ ansible_user_id }}"
+        group: "{{ ansible_user_gid }}"
+        mode: '0600'
+      become: true
+
   handlers:
     - name: Redémarrer containerd
       ansible.builtin.systemd:
